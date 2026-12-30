@@ -543,9 +543,10 @@ if (switchProfileBtn) {
         async function clearAvatarFromServer() {
             if (!profile || !profile.enrollment) return;
             try {
+                const token = localStorage.getItem('student_token') || '';
                 await fetch('/api/student/profile', {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
+                    headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
                     body: JSON.stringify({
                         enrollment: profile.enrollment,
                         avatar: ''
@@ -577,9 +578,10 @@ if (switchProfileBtn) {
             if (!profile || !profile.enrollment) return;
 
             try {
+                const token = localStorage.getItem('student_token') || '';
                 const res = await fetch('/api/student/profile', {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
+                    headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
                     body: JSON.stringify({
                         enrollment: profile.enrollment,
                         about: text
@@ -624,9 +626,10 @@ if (switchProfileBtn) {
             const newSem = sel ? sel.value.trim() : '';
 
             try {
+                const token = localStorage.getItem('student_token') || '';
                 const res = await fetch('/api/student/profile', {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
+                    headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
                     body: JSON.stringify({
                         enrollment: profile.enrollment,
                         semester: newSem

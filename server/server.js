@@ -7,6 +7,9 @@ const { Pool } = require('pg');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const { createClient } = require('@supabase/supabase-js');
+const { send, readBody } = require('./utils/http');
+const { createRateLimiter } = require('./middleware/rateLimit');
+const { createAuthMiddleware } = require('./middleware/auth');
 
 // Load .env variables if available (for local development)
 try {
@@ -28,7 +31,9 @@ let currentPort = DEFAULT_PORT;
 const DATABASE_URL = process.env.SUPABASE_DB_URL || process.env.DATABASE_URL || process.env.SUPERBASE_DB_URL;
 if (!DATABASE_URL) { console.error('FATAL: No DATABASE_URL or SUPABASE_DB_URL set in environment.'); process.exit(1); }
 
-const JWT_SECRET = process.env.JWT_SECRET || 'fallback-dev-secret-change-in-production';
+const JWT_SECRET = process.env.JWT_SECRET || (process.env.NODE_ENV === 'production'
+    ? (() => { console.error('FATAL: JWT_SECRET must be set in production.'); process.exit(1); })()
+    : 'fallback-dev-secret-change-in-production');
 const BCRYPT_ROUNDS = 10;
 
 const pool = new Pool({
@@ -217,85 +222,25 @@ async function migratePlainTextPasswords() {
     }
 }
 
-// --- JWT helpers ---
-function signToken(payload) {
-    return jwt.sign(payload, JWT_SECRET, { expiresIn: '7d' });
-}
+// --- Auth & Rate Limiting ---
+const {
+    signToken,
+    verifyToken,
+    authenticate,
+    authenticateAdmin,
+    authenticateCoordinator
+} = createAuthMiddleware({ jwtSecret: JWT_SECRET, pool });
 
-/**
- * Reads and verifies the Bearer token from the Authorization header.
- * Returns decoded payload or null if invalid/missing.
- */
-function verifyToken(req) {
-    const auth = req.headers['authorization'] || '';
-    if (!auth.startsWith('Bearer ')) return null;
-    try {
-        return jwt.verify(auth.slice(7), JWT_SECRET);
-    } catch (_) {
-        return null;
-    }
-}
-
-/**
- * Middleware-style helper: verifies the teacher JWT.
- * Returns { teacherId, teacherName } or sends 401 and returns null.
- */
-function authenticate(req, res) {
-    const payload = verifyToken(req);
-    if (!payload || payload.role !== 'teacher') {
-        send(res, 401, { error: 'Authentication required. Please log in again.' });
-        return null;
-    }
-    return payload;
-}
-
-/**
- * Middleware-style helper: verifies the admin JWT.
- * Returns { adminId, username } or sends 401/403 and returns null.
- */
-function authenticateAdmin(req, res) {
-    const payload = verifyToken(req);
-    if (!payload) {
-        send(res, 401, { error: 'Authentication required. Please log in again.' });
-        return null;
-    }
-    if (payload.role !== 'admin') {
-        send(res, 403, { error: 'Forbidden: admin access only.' });
-        return null;
-    }
-    return payload;
-}
-
-/**
- * Middleware-style helper: verifies the student JWT, then queries database
- * directly to check coordinator status and class scope (never trust token claims).
- * Returns the student row or sends 403 (or 401) and returns null.
- * A coordinator with blank semester or section is rejected.
- */
-async function authenticateCoordinator(req, res) {
-    const payload = verifyToken(req);
-    if (!payload || !payload.enrollment) {
-        send(res, 401, { error: 'Authentication required. Please log in as a student.' });
-        return null;
-    }
-    const { enrollment } = payload;
-    const r = await pool.query(
-        'SELECT enrollment, name, section, semester, is_coordinator FROM students WHERE enrollment = $1',
-        [enrollment]
-    );
-    if (!r.rows.length) {
-        send(res, 403, { error: 'Student record not found.' });
-        return null;
-    }
-    const student = r.rows[0];
-    const sem = (student.semester || '').trim();
-    const sec = (student.section || '').trim();
-    if (!student.is_coordinator || !sem || !sec) {
-        send(res, 403, { error: 'Forbidden: coordinator privileges required with valid semester and section assigned.' });
-        return null;
-    }
-    return student;
-}
+const authRateLimit = createRateLimiter({
+    windowMs: 60_000,
+    max: 20,
+    message: 'Too many login attempts. Please wait a minute and try again.'
+});
+const markRateLimit = createRateLimiter({
+    windowMs: 60_000,
+    max: 60,
+    message: 'Too many check-in requests. Please wait a moment.'
+});
 
 // --- SSE clients & replay buffer ---
 //
@@ -519,14 +464,17 @@ const server = http.createServer(async (req, res) => {
             }
         }
 
-        // --- static CSS files ---
+        // --- static CSS & JS files ---
         if (req.method === 'GET' && (pathname.startsWith('/styles/') || pathname.startsWith('/scripts/'))) {
             try {
-                const filePath = path.join(__dirname, '../public', pathname);
-                const fileContent = fs.readFileSync(filePath);
-                const mime = pathname.endsWith('.css') ? 'text/css' : 'application/javascript';
-                res.writeHead(200, { 'Content-Type': mime, 'Cache-Control': 'no-cache, must-revalidate' });
-                return res.end(fileContent);
+                const publicDir = path.resolve(__dirname, '../public');
+                const filePath = path.resolve(publicDir, '.' + pathname);
+                if (filePath.startsWith(publicDir + path.sep)) {
+                    const fileContent = fs.readFileSync(filePath);
+                    const mime = pathname.endsWith('.css') ? 'text/css' : 'application/javascript';
+                    res.writeHead(200, { 'Content-Type': mime, 'Cache-Control': 'no-cache, must-revalidate' });
+                    return res.end(fileContent);
+                }
             } catch (err) {
                 // Ignore missing file, fallback to 404 below
             }
@@ -592,6 +540,7 @@ const server = http.createServer(async (req, res) => {
 
         // --- student login ---
         if (req.method === 'POST' && pathname === '/api/student/login') {
+            if (!authRateLimit(req, res, 'student-login')) return;
             const { identifier, password } = await readBody(req);
             const id = (identifier || '').trim();
             if (!id || !password) return send(res, 400, { error: 'Identifier and password are required' });
@@ -621,35 +570,7 @@ const server = http.createServer(async (req, res) => {
         }
 
 
-        // --- student/teacher password reset confirm ---
-        if (req.method === 'POST' && pathname === '/api/auth/reset-password-confirm') {
-            const { token, newPassword } = await readBody(req);
-            if (!token || !newPassword) return send(res, 400, { error: 'Token and password required' });
-            if (!supabase) return send(res, 500, { error: 'Supabase configuration missing' });
-
-            // Ask Supabase to verify the token and return the user
-            const { data: { user }, error } = await supabase.auth.getUser(token);
-            if (error || !user) return send(res, 401, { error: 'Invalid or expired reset token' });
-
-            // We have the user's email. Hash the new password and update Postgres.
-            const hashed = await bcrypt.hash(newPassword, BCRYPT_ROUNDS);
-            
-            const studentCheck = await pool.query('SELECT enrollment FROM students WHERE email = $1', [user.email]);
-            const teacherCheck = await pool.query('SELECT id FROM teachers WHERE email = $1', [user.email]);
-            
-            if (studentCheck.rows.length) {
-                await pool.query('UPDATE students SET password = $1 WHERE email = $2', [hashed, user.email]);
-            } else if (teacherCheck.rows.length) {
-                await pool.query('UPDATE teachers SET password = $1 WHERE email = $2', [hashed, user.email]);
-            }
-
-            // Optional: also update the auth.users table in Supabase so their Supabase account stays in sync
-            // Since we have their token, we can temporarily set the session and update
-            await supabase.auth.setSession({ access_token: token, refresh_token: '' });
-            await supabase.auth.updateUser({ password: newPassword });
-            
-            return send(res, 200, { ok: true, message: 'Password updated' });
-        }
+        // (password reset confirm handled by unified route below)
 
         // --- get session info by token ---
         if (req.method === 'GET' && pathname === '/api/session-info') {
@@ -679,6 +600,7 @@ const server = http.createServer(async (req, res) => {
 
         // --- mark attendance ---
         if (req.method === 'POST' && pathname === '/api/mark') {
+            if (!markRateLimit(req, res, 'mark')) return;
             const { enrollment, token } = await readBody(req);
             const normEnrollment = (enrollment || '').trim().toUpperCase();
             if (!normEnrollment) return send(res, 400, { error: 'enrollment is required' });
@@ -970,9 +892,16 @@ const server = http.createServer(async (req, res) => {
         // --- student: update profile (about, semester, name) ---
         // (Avatars are stored locally on client and kept out of Supabase)
         if (req.method === 'POST' && pathname === '/api/student/profile') {
+            const payload = verifyToken(req);
+            if (!payload || !payload.enrollment) {
+                return send(res, 401, { error: 'Authentication required. Please log in again.' });
+            }
             const { enrollment, name, about, semester } = await readBody(req);
             const normEnrollment = (enrollment || '').trim().toUpperCase();
             if (!normEnrollment) return send(res, 400, { error: 'enrollment is required' });
+            if (payload.enrollment.toUpperCase() !== normEnrollment) {
+                return send(res, 403, { error: 'Forbidden: you can only update your own profile.' });
+            }
 
             const stCheck = await pool.query(
                 'SELECT enrollment, name, section, semester, avatar, about FROM students WHERE enrollment = $1',
@@ -1225,6 +1154,7 @@ const server = http.createServer(async (req, res) => {
 
         // --- teacher auth ---
         if (req.method === 'POST' && pathname === '/api/login') {
+            if (!authRateLimit(req, res, 'teacher-login')) return;
             const { username, password } = await readBody(req);
             if (!username || !password) return send(res, 400, { error: 'Username and password required' });
             const r = await pool.query('SELECT id, name, password FROM teachers WHERE username = $1', [username]);
@@ -1970,6 +1900,7 @@ const server = http.createServer(async (req, res) => {
 
         // --- super-admin auth & management ---
         if (req.method === 'POST' && pathname === '/api/admin/login') {
+            if (!authRateLimit(req, res, 'admin-login')) return;
             const { username, password } = await readBody(req);
             if (!username || !password) return send(res, 400, { error: 'Username or email and password required' });
             const r = await pool.query('SELECT id, username, password FROM attendance_admins WHERE username = $1 OR email = $1', [username]);

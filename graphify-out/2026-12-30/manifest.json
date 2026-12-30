@@ -1,0 +1,21 @@
+{
+  ".impeccable/config.json": {
+    "mtime": 1789149361.2147436,
+    "seen": 1792773360.7726421,
+    "ast_hash": "11224c4c896e7019a08680044d8f311f",
+    "semantic_hash": "11224c4c896e7019a08680044d8f311f",
+    "ast_empty": true
+  },
+  "package.json": {
+    "mtime": 1789238907.4152732,
+    "seen": 1792773360.772655,
+    "ast_hash": "abb24e7dc017419cdef17502ad6a3d81",
+    "semantic_hash": "abb24e7dc017419cdef17502ad6a3d81"
+  },
+  "server.js": {
+    "mtime": 1789581093.9000325,
+    "seen": 1792773360.7731886,
+    "ast_hash": "9d65829f60566416366bf4f816defb27",
+    "semantic_hash": "9d65829f60566416366bf4f816defb27"
+  }
+}
