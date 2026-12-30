@@ -1424,6 +1424,7 @@
                     return;
                 }
                 renderQr(data.qrToken);
+                startQrRotation();
                 currentSessionId = data.sessionId;
                 presentList = [];
                 renderRows();
@@ -1438,7 +1439,28 @@
             }
         }
 
+        let _qrRotateTimer = null;
+        function startQrRotation() {
+            stopQrRotation();
+            _qrRotateTimer = setInterval(async () => {
+                try {
+                    const r = await apiFetch('/api/rotate-qr', { method: 'POST', body: JSON.stringify({}) });
+                    if (r.ok) {
+                        const data = await r.json();
+                        if (data.qr_token) renderQr(data.qr_token);
+                    }
+                } catch (_) {}
+            }, 15_000);
+        }
+        function stopQrRotation() {
+            if (_qrRotateTimer) {
+                clearInterval(_qrRotateTimer);
+                _qrRotateTimer = null;
+            }
+        }
+
         async function closeSession() {
+            stopQrRotation();
             await apiFetch('/api/close-session', {
                 method: 'POST',
                 body: JSON.stringify({})

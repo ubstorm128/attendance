@@ -682,9 +682,10 @@ let token = new URLSearchParams(location.search).get('token');
             if (!profile || !qrToken) return;
 
             try {
+                const studentToken = localStorage.getItem('student_token') || '';
                 const res = await fetch('/api/mark', {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
+                    headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${studentToken}` },
                     body: JSON.stringify({
                         enrollment: profile.enrollment,
                         token: qrToken

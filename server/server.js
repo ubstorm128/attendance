@@ -287,24 +287,6 @@ const heartbeatInterval = setInterval(() => {
 }, 30_000);
 heartbeatInterval.unref(); // don't block process exit
 
-function send(res, code, body) {
-    res.writeHead(code, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify(body));
-}
-
-function readBody(req) {
-    return new Promise((resolve, reject) => {
-        const chunks = [];
-        req.on('data', c => chunks.push(c));
-        req.on('end', () => {
-            try {
-                const raw = Buffer.concat(chunks).toString('utf8');
-                resolve(raw ? JSON.parse(raw) : {});
-            } catch (e) { reject(e); }
-        });
-    });
-}
-
 function csvEscape(v) {
     const str = String(v ?? '');
     return /[",\n]/.test(str) ? `"${str.replace(/"/g, '""')}"` : str;
@@ -628,10 +610,25 @@ const server = http.createServer(async (req, res) => {
         // --- mark attendance ---
         if (req.method === 'POST' && pathname === '/api/mark') {
             if (!markRateLimit(req, res, 'mark')) return;
+            const authPayload = verifyToken(req);
+            if (!authPayload || !authPayload.enrollment) {
+                return send(res, 401, { error: 'Authentication required. Please log in as a student.' });
+            }
             const { enrollment, token } = await readBody(req);
-            const normEnrollment = (enrollment || '').trim().toUpperCase();
-            if (!normEnrollment) return send(res, 400, { error: 'enrollment is required' });
+            const normEnrollment = authPayload.enrollment.trim().toUpperCase();
+            if (enrollment && enrollment.trim().toUpperCase() !== normEnrollment) {
+                return send(res, 403, { error: 'Forbidden: you can only mark attendance for yourself.' });
+            }
             if (!token) return send(res, 400, { error: 'missing QR token — scan the code again' });
+
+            // Read or issue signed device_id cookie (one device = one student per session)
+            const cookieHeader = req.headers.cookie || '';
+            const match = cookieHeader.match(/(?:^|;\s*)device_id=([^;]+)/);
+            let deviceId = match ? decodeURIComponent(match[1]) : '';
+            if (!deviceId) {
+                deviceId = nodeCrypto.randomBytes(16).toString('hex');
+                res.setHeader('Set-Cookie', `device_id=${encodeURIComponent(deviceId)}; HttpOnly; Path=/; SameSite=Lax; Max-Age=31536000`);
+            }
 
             const sR = await pool.query(
                 'SELECT enrollment, name, section FROM students WHERE enrollment = $1',
@@ -641,11 +638,19 @@ const server = http.createServer(async (req, res) => {
             const student = sR.rows[0];
 
             const sessR = await pool.query(
-                'SELECT id, teacher_id, teacher_name, subject, subject_id, qr_token FROM sessions WHERE active = true AND qr_token = $1',
+                'SELECT id, teacher_id, teacher_name, subject, subject_id, qr_token FROM sessions WHERE active = true AND (qr_token = $1 OR prev_qr_token = $1)',
                 [token]
             );
             if (!sessR.rows.length) return send(res, 401, { error: 'QR code is invalid or expired' });
             const session = sessR.rows[0];
+
+            const deviceCheck = await pool.query(
+                'SELECT enrollment FROM attendance WHERE session_id = $1 AND device_id = $2 AND enrollment <> $3 LIMIT 1',
+                [session.id, deviceId, normEnrollment]
+            );
+            if (deviceCheck.rows.length) {
+                return send(res, 403, { error: 'This device has already been used to mark attendance for another student in this session.' });
+            }
 
             // Auto-resolve section and semester from active teacher subject if student section is blank
             let resolvedSection = student.section || '';
@@ -680,8 +685,8 @@ const server = http.createServer(async (req, res) => {
             }
 
             const insR = await pool.query(
-                'INSERT INTO attendance (session_id, enrollment, name, section, time) VALUES ($1, $2, $3, $4, now()) RETURNING *',
-                [session.id, normEnrollment, student.name, resolvedSection]
+                'INSERT INTO attendance (session_id, enrollment, name, section, device_id, time) VALUES ($1, $2, $3, $4, $5, now()) RETURNING *',
+                [session.id, normEnrollment, student.name, resolvedSection, deviceId]
             );
             const record = insR.rows[0];
 
@@ -1735,6 +1740,23 @@ const server = http.createServer(async (req, res) => {
             await pool.query('UPDATE sessions SET active = false, qr_token = NULL WHERE teacher_id = $1 AND active = true', [teacherId]);
             broadcastTo(teacherId, { type: 'closed' });
             return send(res, 200, { ok: true });
+        }
+
+        // --- rotate QR token (anti-proxy) ---
+        if (req.method === 'POST' && pathname === '/api/rotate-qr') {
+            const auth = authenticate(req, res);
+            if (!auth) return;
+            const { teacherId } = auth;
+            const newToken = nodeCrypto.randomBytes(16).toString('hex');
+            const upd = await pool.query(
+                `UPDATE sessions
+                 SET prev_qr_token = qr_token, qr_token = $1
+                 WHERE teacher_id = $2 AND active = true
+                 RETURNING qr_token`,
+                [newToken, teacherId]
+            );
+            if (!upd.rows.length) return send(res, 404, { error: 'No active session found' });
+            return send(res, 200, { ok: true, qr_token: upd.rows[0].qr_token });
         }
 
         // --- delete session ---
