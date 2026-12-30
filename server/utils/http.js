@@ -1,4 +1,14 @@
 /**
+ * Apply standard security headers to an HTTP response.
+ * @param {import('http').ServerResponse} res
+ */
+function setSecurityHeaders(res) {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+}
+
+/**
  * Send a JSON HTTP response.
  * @param {import('http').ServerResponse} res
  * @param {number} status
@@ -48,4 +58,4 @@ function getClientIp(req) {
     return req.socket?.remoteAddress || 'unknown';
 }
 
-module.exports = { send, readBody, getClientIp };
+module.exports = { send, readBody, getClientIp, setSecurityHeaders };

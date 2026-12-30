@@ -7,7 +7,7 @@ const { Pool } = require('pg');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const { createClient } = require('@supabase/supabase-js');
-const { send, readBody } = require('./utils/http');
+const { send, readBody, setSecurityHeaders } = require('./utils/http');
 const { createRateLimiter } = require('./middleware/rateLimit');
 const { createAuthMiddleware } = require('./middleware/auth');
 
@@ -182,6 +182,10 @@ async function initDb() {
         // If attendance_admins table is completely empty, insert initial attendance_admin account
         const adminCheck = await pool.query('SELECT 1 FROM attendance_admins LIMIT 1');
         if (adminCheck.rows.length === 0) {
+            if (process.env.NODE_ENV === 'production' && !process.env.ATTENDANCE_ADMIN_PASS) {
+                console.error('FATAL: ATTENDANCE_ADMIN_PASS must be set in production when seeding initial admin.');
+                process.exit(1);
+            }
             const initialUser = process.env.ATTENDANCE_ADMIN_USER || 'admin';
             const initialPass = process.env.ATTENDANCE_ADMIN_PASS || 'admin123';
             const initialEmail = process.env.ADMIN_EMAIL || 'admin@example.com';
@@ -424,9 +428,32 @@ async function executeBulkUpload({ subj, teacherId, teacherName, body, filterEle
 }
 
 const server = http.createServer(async (req, res) => {
+    const reqStart = Date.now();
+    setSecurityHeaders(res);
+    res.on('finish', () => {
+        if (req.url && !req.url.startsWith('/api/stream')) {
+            console.log(JSON.stringify({
+                ts: new Date().toISOString(),
+                method: req.method,
+                path: req.url.split('?')[0],
+                status: res.statusCode,
+                ms: Date.now() - reqStart
+            }));
+        }
+    });
     try {
         const host = (req.headers && req.headers.host) ? req.headers.host : `localhost:${currentPort}`;
         const { pathname, searchParams } = new URL(req.url ?? '/', `http://${host}`);
+
+        // --- health check ---
+        if (req.method === 'GET' && pathname === '/api/health') {
+            try {
+                await pool.query('SELECT 1');
+                return send(res, 200, { ok: true, db: 'up' });
+            } catch {
+                return send(res, 503, { ok: false, db: 'down' });
+            }
+        }
 
         // --- static pages ---
         const pageRoutes = {
@@ -2283,3 +2310,15 @@ initDb()
         console.error('Failed to initialize database:', err);
         process.exit(1);
     });
+
+function shutdown(signal) {
+    console.log(`Received ${signal}. Shutting down gracefully...`);
+    server.close(async () => {
+        try { await pool.end(); } catch (_) {}
+        process.exit(0);
+    });
+    setTimeout(() => process.exit(1), 10_000).unref();
+}
+
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));

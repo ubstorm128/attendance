@@ -2,6 +2,7 @@ const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 const { createRateLimiter } = require('../server/middleware/rateLimit');
 const { createAuthMiddleware } = require('../server/middleware/auth');
+const { setSecurityHeaders } = require('../server/utils/http');
 
 function mockReq(headers = {}, remoteAddress = '127.0.0.1') {
     return { headers, socket: { remoteAddress } };
@@ -80,5 +81,15 @@ describe('auth middleware', () => {
         const res2 = mockRes();
         const payload = auth.authenticateAdmin(mockReq({ authorization: `Bearer ${adminToken}` }), res2);
         assert.equal(payload.role, 'admin');
+    });
+});
+
+describe('http security headers', () => {
+    it('sets standard security headers on responses', () => {
+        const res = mockRes();
+        setSecurityHeaders(res);
+        assert.equal(res.headers['X-Content-Type-Options'], 'nosniff');
+        assert.equal(res.headers['X-Frame-Options'], 'DENY');
+        assert.equal(res.headers['Referrer-Policy'], 'strict-origin-when-cross-origin');
     });
 });
